@@ -106,11 +106,10 @@ defmodule Swoosh.Adapters.AmazonSES do
   alias Swoosh.Email
   alias Swoosh.Adapters.XML.Helpers, as: XMLHelper
   alias Swoosh.Adapters.SMTP.Helpers, as: SMTPHelper
+  alias Swoosh.Adapters.AmazonSES.Sigv4
 
-  @encoding "AWS4-HMAC-SHA256"
   @host_prefix "email."
   @host_suffix ".amazonaws.com"
-  @service_name "ses"
   @action "SendRawEmail"
   @base_headers %{"Content-Type" => "application/x-www-form-urlencoded"}
   @version "2010-12-01"
@@ -229,81 +228,12 @@ defmodule Swoosh.Adapters.AmazonSES do
   end
 
   defp prepare_headers(headers, query, config, provider_options) do
-    current_date_time = DateTime.utc_now()
+    sigv4_config = Keyword.put(config, :host, host(config))
 
     headers
-    |> prepare_header_host(config)
-    |> prepare_header_date(current_date_time)
-    |> prepare_header_length(query)
-    |> prepare_header_authorization(query, current_date_time, config)
+    |> Sigv4.sign(query, sigv4_config)
     |> prepare_header_security_token(provider_options)
     |> Map.to_list()
-  end
-
-  defp prepare_header_authorization(headers, query, current_date_time, config) do
-    signed_header_list = generate_signed_header_list(headers)
-    headers_string = setup_headers_string(headers)
-
-    signature =
-      query
-      |> determine_request_hash(headers_string, signed_header_list)
-      |> generate_signing_string(config, current_date_time)
-      |> generate_signature(current_date_time, config[:region], config[:secret])
-
-    authorization =
-      prepare_authorization(config, signed_header_list, current_date_time, signature)
-
-    Map.put(headers, "Authorization", authorization)
-  end
-
-  defp setup_headers_string(headers) do
-    headers
-    |> Enum.sort()
-    |> Enum.map_join("\n", fn {k, v} -> "#{String.downcase(k)}:#{v}" end)
-  end
-
-  defp generate_signed_header_list(headers) do
-    headers
-    |> Map.keys()
-    |> Enum.map_join(";", &String.downcase/1)
-  end
-
-  defp determine_request_hash(query, headers, signed_header_list) do
-    hashed_query = :crypto.hash(:sha256, query) |> Base.encode16(case: :lower)
-
-    canonical_request =
-      [
-        "POST",
-        "/",
-        "",
-        "#{headers}",
-        "",
-        signed_header_list,
-        hashed_query
-      ]
-      |> Enum.join("\n")
-
-    :crypto.hash(:sha256, canonical_request) |> Base.encode16(case: :lower)
-  end
-
-  defp prepare_header_host(headers, config) do
-    Map.put(headers, "Host", @host_prefix <> config[:region] <> @host_suffix)
-  end
-
-  defp prepare_header_date(headers, date_time) do
-    Map.put(headers, "X-Amz-Date", amz_datetime(date_time))
-  end
-
-  defp prepare_header_length(headers, query) do
-    Map.put(headers, "Content-Length", query |> String.length() |> to_string())
-  end
-
-  defp prepare_authorization(config, signed_header_list, date_time, signature) do
-    date = amz_date(date_time)
-
-    credential = "#{config[:access_key]}/#{date}/#{config[:region]}/#{@service_name}/aws4_request"
-
-    "#{@encoding} Credential=#{credential}, SignedHeaders=#{signed_header_list}, Signature=#{signature}"
   end
 
   defp prepare_header_security_token(headers, %{security_token: token}) do
@@ -312,49 +242,5 @@ defmodule Swoosh.Adapters.AmazonSES do
 
   defp prepare_header_security_token(headers, _provider_options), do: headers
 
-  defp generate_signature(string_to_sign, date_time, region, secret) do
-    ("AWS4" <> secret)
-    |> encrypt_value(amz_date(date_time))
-    |> encrypt_value(region)
-    |> encrypt_value(@service_name)
-    |> encrypt_value("aws4_request")
-    |> encrypt_value(string_to_sign)
-    |> Base.encode16(case: :lower)
-  end
-
-  defp generate_signing_string(request_hash, config, dt) do
-    date = amz_date(dt)
-    normalized_date_time = amz_datetime(dt)
-
-    [
-      @encoding,
-      "#{normalized_date_time}",
-      "#{date}/#{config[:region]}/#{@service_name}/aws4_request",
-      request_hash
-    ]
-    |> Enum.join("\n")
-  end
-
-  defp encrypt_value(secret, unencrypted_data),
-    do: :crypto.mac(:hmac, :sha256, secret, unencrypted_data)
-
-  defp amz_date(dt) do
-    date_string =
-      Enum.map_join(
-        [dt.month, dt.day],
-        &String.pad_leading(to_string(&1), 2, "0")
-      )
-
-    "#{dt.year}#{date_string}"
-  end
-
-  defp amz_datetime(dt) do
-    time_string =
-      Enum.map_join(
-        [dt.hour, dt.minute, dt.second],
-        &String.pad_leading(to_string(&1), 2, "0")
-      )
-
-    "#{amz_date(dt)}T#{time_string}Z"
-  end
+  defp host(config), do: @host_prefix <> config[:region] <> @host_suffix
 end
